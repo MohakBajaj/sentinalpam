@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>SentinelPAM -- Adaptive Privileged Access Risk Engine</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#0b0f14; color:#e6edf3; font-family: ui-sans-serif, system-ui, sans-serif; margin:0; padding:24px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:#8b949e; font-size:13px; margin-bottom:20px; }
+  .grid { display:grid; grid-template-columns: 2fr 1fr; gap:16px; }
+  .card { background:#111820; border:1px solid #22303c; border-radius:10px; padding:16px; margin-bottom:16px; }
+  .card h2 { font-size:14px; text-transform:uppercase; letter-spacing:.04em; color:#8b949e; margin:0 0 12px; }
+  button { background:#1f6feb; color:white; border:none; border-radius:6px; padding:6px 12px; font-size:12px; cursor:pointer; margin:2px; }
+  button.anomaly { background:#a1341e; }
+  button:hover { opacity:.85; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid #22303c; }
+  .risk-ALLOW { color:#3fb950; }
+  .risk-THROTTLE { color:#d29922; }
+  .risk-STEP_UP { color:#db6d28; }
+  .risk-FREEZE { color:#f85149; font-weight:bold; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:12px; font-size:11px; background:#1f6feb22; color:#58a6ff; }
+  .metric { font-size:24px; font-weight:600; }
+  input { background:#0b0f14; border:1px solid #22303c; color:#e6edf3; border-radius:6px; padding:6px; font-size:12px; margin:2px; }
+  #verifyResult, #auditLog, #secretsList { font-size:12px; }
+  .ok { color:#3fb950; } .bad { color:#f85149; }
+  pre { white-space:pre-wrap; word-break:break-all; font-size:11px; color:#8b949e; }
+</style>
+</head>
+<body>
+
+<h1>SentinelPAM</h1>
+<div class="sub">Continuous behavioral risk engine for privileged accounts -- PQC-secured vault + tamper-evident audit ledger (ML-KEM-768 / ML-DSA-65)</div>
+
+<div class="grid">
+  <div>
+    <div class="card">
+      <h2>Inject a scenario</h2>
+      <button onclick="runScenario('normal')">Normal session</button>
+      <div id="anomalyButtons"></div>
+    </div>
+
+    <div class="card">
+      <h2>Live risk feed</h2>
+      <canvas id="riskChart" height="80"></canvas>
+      <table id="sessionsTable">
+        <thead><tr><th>Session</th><th>Identity</th><th>Host</th><th>Geo</th><th>Risk</th><th>Decision</th><th>Ground truth</th><th>Why</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div>
+    <div class="card">
+      <h2>Model metrics (held-out test set)</h2>
+      <div id="metrics">loading...</div>
+    </div>
+
+    <div class="card">
+      <h2>PQC audit ledger</h2>
+      <button onclick="verifyChain()">Verify chain</button>
+      <button onclick="tamperChain()" style="background:#a1341e">Tamper record #2 (demo)</button>
+      <div id="verifyResult"></div>
+      <div id="auditLog" style="max-height:220px; overflow:auto; margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>PQC credential vault</h2>
+      <input id="secretName" placeholder="secret name (e.g. db-prod-01)" />
+      <input id="secretValue" placeholder="secret value" />
+      <button onclick="storeSecret()">Store (ML-KEM-768 hybrid encrypt)</button>
+      <div id="secretsList" style="margin-top:8px;"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ANOMALIES = ["off_hours_access","new_geo_new_host","privilege_escalation_chain","mass_data_export","log_tampering","credential_dumping"];
+document.getElementById('anomalyButtons').innerHTML = ANOMALIES.map(a =>
+  `<button class="anomaly" onclick="runScenario('${a}')">${a.replaceAll('_',' ')}</button>`).join('');
+
+const ctx = document.getElementById('riskChart');
+const chart = new Chart(ctx, {
+  type: 'line',
+  data: { labels: [], datasets: [{ label: 'risk score', data: [], borderColor: '#58a6ff', tension: .3 }] },
+  options: { scales: { y: { min:0, max:1 } }, plugins: { legend: { display:false } } }
+});
+
+function addRow(r) {
+  const tbody = document.querySelector('#sessionsTable tbody');
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td>${r.session_id}</td><td>${r.identity}</td><td>${r.host}</td><td>${r.geo}</td>
+    <td class="risk-${r.decision}">${r.risk_score}</td><td class="risk-${r.decision}">${r.decision}</td>
+    <td>${r.ground_truth}${r.anomaly_type ? ' ('+r.anomaly_type+')' : ''}</td><td>${r.reason}</td>`;
+  tbody.prepend(tr);
+  chart.data.labels.push(r.session_id);
+  chart.data.datasets[0].data.push(r.risk_score);
+  if (chart.data.labels.length > 30) { chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+  chart.update();
+}
+
+async function runScenario(name) {
+  const res = await fetch(`/api/demo/run?scenario=${name}`, { method: 'POST' });
+  const data = await res.json();
+  addRow(data);
+}
+
+async function loadMetrics() {
+  const res = await fetch('/api/metrics');
+  const m = await res.json();
+  document.getElementById('metrics').innerHTML =
+    `<div class="metric">${(m.precision*100).toFixed(1)}% precision / ${(m.recall*100).toFixed(1)}% recall</div>
+     <div class="sub">TP ${m.tp} · FP ${m.fp} · FN ${m.fn} · TN ${m.tn} (n=${m.test_size} held-out sessions)</div>`;
+}
+
+async function verifyChain() {
+  const res = await fetch('/api/audit/verify');
+  const r = await res.json();
+  document.getElementById('verifyResult').innerHTML = r.valid
+    ? `<span class="ok">VALID</span> -- ${r.length} records, ${r.algorithm}`
+    : `<span class="bad">TAMPER DETECTED</span> at record #${r.broken_at}: ${r.reason}`;
+  loadAudit();
+}
+
+async function tamperChain() {
+  await fetch('/api/audit/tamper/2', { method: 'POST' });
+  verifyChain();
+}
+
+async function loadAudit() {
+  const res = await fetch('/api/audit');
+  const log = await res.json();
+  document.getElementById('auditLog').innerHTML = log.slice(-10).reverse().map(e =>
+    `<div>#${e.seq} <span class="badge">${e.event.type}</span> hash=${e.record_hash.slice(0,12)}...</div>`).join('');
+}
+
+async function storeSecret() {
+  const name = document.getElementById('secretName').value;
+  const value = document.getElementById('secretValue').value;
+  if (!name || !value) return;
+  await fetch('/api/vault/secrets', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name, value}) });
+  document.getElementById('secretName').value = ''; document.getElementById('secretValue').value = '';
+  loadSecrets();
+}
+
+async function revealSecret(name) {
+  const res = await fetch(`/api/vault/secrets/${name}/reveal`, { method: 'POST' });
+  const r = await res.json();
+  alert(r.denied ? `DENIED: ${r.reason}` : `Revealed: ${r.value}`);
+}
+
+async function loadSecrets() {
+  const res = await fetch('/api/vault/secrets');
+  const secrets = await res.json();
+  document.getElementById('secretsList').innerHTML = secrets.map(s =>
+    `<div>${s.name} <span class="sub">(ciphertext ${s.ciphertext_len}B, KEM ct ${s.kem_ct_len}B)</span> <button onclick="revealSecret('${s.name}')">Reveal</button></div>`).join('');
+}
+
+const ws = new WebSocket(`ws://${location.host}/ws/live`);
+ws.onmessage = (msg) => { /* live updates also arrive via POST response; kept for multi-client sync */ };
+
+loadMetrics(); loadAudit(); loadSecrets();
+</script>
+</body>
+</html>
